@@ -82,7 +82,7 @@ class NoteRepositoryImpl(
 
         return syncMutex.withLock {
             try {
-                val syncResult = processRemoteActions.withRemoteOperationLock {
+                processRemoteActions.withRemoteOperationLock {
                     val syncMethod =
                         if (idMappingDao.getCountByCloudService(syncProvider.type) == 0)
                             SyncMethod.TITLE else SyncMethod.MAPPING
@@ -108,13 +108,13 @@ class NoteRepositoryImpl(
 
                     if (syncMethod == SyncMethod.TITLE) applyMappingChanges(result, syncProvider) // Initial import
                     applyLocalUpdates(result.localUpdates, syncProvider)
+                    applyRemoteUpdates(result.remoteUpdates)
+                    if (syncMethod == SyncMethod.MAPPING && syncProvider.type == CloudService.FILE_STORAGE) {
+                        healLegacyTitles(localNotes, allRemoteNotes, result)
+                    }
                     result
                 } ?: return@withLock GenericError("Failed to fetch remote notes")
 
-                applyRemoteUpdates(syncResult.remoteUpdates)
-                if (syncMethod == SyncMethod.MAPPING && syncProvider.type == CloudService.FILE_STORAGE) {
-                    healLegacyTitles(localNotes, allRemoteNotes, syncResult)
-                }
                 Log.i(tag, "syncNotes: Synchronization completed successfully")
             } catch (e: Exception) {
                 Log.e(tag, "syncNotes: Synchronization failed: ${e.message}", e)
