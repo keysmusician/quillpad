@@ -5,6 +5,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.qosp.notes.Config
 import org.qosp.notes.data.dao.IdMappingDao
 import org.qosp.notes.data.dao.NoteDao
@@ -31,6 +33,10 @@ class ProcessRemoteActions(
 
     // Map to track pending remote operation jobs by noteId
     private val pendingJobs = ConcurrentHashMap<Long, Job>()
+    private val remoteOperationMutex = Mutex()
+
+    suspend fun <T> withRemoteOperationLock(block: suspend () -> T): T =
+        remoteOperationMutex.withLock { block() }
 
     /**
      * Process a remote operation for a note.
@@ -66,24 +72,27 @@ class ProcessRemoteActions(
                 // Get the latest operation for this noteId
                 var latestAction = operationQueue.remove(noteId)
                 while (latestAction != null) {
-                    // Process the operation based on its type
-                    when (latestAction) {
-                        is Create -> {
-                            last = latestAction.note.content.takeLast(4)
-                            Log.d(tag, "insertRemoteNote: for note ID=$noteId ending ...$last")
-                            backendProvider.syncProvider.value?.let { insertRemote(it, latestAction.note) }
-                        }
+                    val action = latestAction
+                    remoteOperationMutex.withLock {
+                        // Process the operation based on its type
+                        when (action) {
+                            is Create -> {
+                                last = action.note.content.takeLast(4)
+                                Log.d(tag, "insertRemoteNote: for note ID=$noteId ending ...$last")
+                                backendProvider.syncProvider.value?.let { createOrUpdateRemote(it, action.note) }
+                            }
 
-                        is Update -> {
-                            last = latestAction.note.content.takeLast(4)
-                            Log.d(tag, "updateRemoteNote: for note ID=$noteId ending ...$last")
-                            backendProvider.syncProvider.value?.let { updateRemote(latestAction.note, it) }
-                        }
+                            is Update -> {
+                                last = action.note.content.takeLast(4)
+                                Log.d(tag, "updateRemoteNote: for note ID=$noteId ending ...$last")
+                                backendProvider.syncProvider.value?.let { updateRemote(action.note, it) }
+                            }
 
-                        is Delete -> {
-                            last = latestAction.note.content.takeLast(4)
-                            Log.d(tag, "deleteRemoteNotes: for $noteId ending ...$last")
-                            backendProvider.syncProvider.value?.let { deleteRemoteNotes(latestAction.note, it) }
+                            is Delete -> {
+                                last = action.note.content.takeLast(4)
+                                Log.d(tag, "deleteRemoteNotes: for $noteId ending ...$last")
+                                backendProvider.syncProvider.value?.let { deleteRemoteNotes(action.note, it) }
+                            }
                         }
                     }
                     latestAction = operationQueue.remove(noteId)
@@ -111,13 +120,18 @@ class ProcessRemoteActions(
         Log.e(tag, "processRemoteOperation: Failed to delete notes: ${e.message}", e)
     }
 
-    private suspend fun insertRemote(syncProvider: ISyncBackend, note: Note) = try {
-        val created = syncProvider.createNote(note)
-        idMappingDao.insert(created.getMapping(note.id, syncProvider.type))
-        noteDao.updateLastModified(note.id, created.lastModified)
+    private suspend fun createOrUpdateRemote(syncProvider: ISyncBackend, note: Note) = try {
+        val existingMapping = idMappingDao.getByLocalIdAndProvider(note.id, syncProvider.type)
+        if (existingMapping != null) {
+            idMappingDao.update(syncProvider.updateNote(note, existingMapping))
+        } else {
+            val created = syncProvider.createNote(note)
+            idMappingDao.insert(created.getMapping(note.id, syncProvider.type))
+            noteDao.updateLastModified(note.id, created.lastModified)
+        }
     } catch (e: Exception) {
-        Log.e(tag, "processRemoteOperation: Failed to create note ID=${note.id}: ${e.message}", e)
-        toaster.showShort(e.message ?: "Failed to create note")
+        Log.e(tag, "processRemoteOperation: Failed to create or update note ID=${note.id}: ${e.message}", e)
+        toaster.showShort(e.message ?: "Failed to create or update note")
     }
 
     private suspend fun updateRemote(note: Note, syncProvider: ISyncBackend) = try {

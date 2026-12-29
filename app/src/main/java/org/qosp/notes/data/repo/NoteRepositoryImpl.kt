@@ -81,31 +81,36 @@ class NoteRepositoryImpl(
         }
 
         return syncMutex.withLock {
-            val syncMethod =
-                if (idMappingDao.getCountByCloudService(syncProvider.type) == 0)
-                    SyncMethod.TITLE else SyncMethod.MAPPING
             try {
-                // Get all local notes (excluding local-only ones)
-                val localNotes = getAll().first().filterNot { it.isLocalOnly || it.isDeleted }
+                val syncResult = processRemoteActions.withRemoteOperationLock {
+                    val syncMethod =
+                        if (idMappingDao.getCountByCloudService(syncProvider.type) == 0)
+                            SyncMethod.TITLE else SyncMethod.MAPPING
 
-                // Get all remote notes and convert to metadata
-                val allRemoteNotes =
-                    syncProvider.getAll() ?: return@withLock GenericError("Failed to fetch remote notes")
-                Log.d(
-                    tag, "syncNotes: Syncing by $syncMethod. " +
-                        "Found ${allRemoteNotes.size} remote notes, and ${localNotes.size} local notes"
-                )
+                    // Get all local notes (excluding local-only ones)
+                    val localNotes = getAll().first().filterNot { it.isLocalOnly || it.isDeleted }
 
-                // Use SynchronizeNotes to determine what updates are needed
-                val syncResult =
-                    synchronizeNotes(localNotes, allRemoteNotes, service = syncProvider.type, syncMethod)
-                Log.d(
-                    tag, "sync updates: ${syncResult.localUpdates.size} local, " +
-                        "${syncResult.remoteUpdates.size} remote"
-                )
+                    // Get all remote notes and convert to metadata
+                    val allRemoteNotes = syncProvider.getAll()
+                        ?: return@withRemoteOperationLock null
+                    Log.d(
+                        tag, "syncNotes: Syncing by $syncMethod. " +
+                            "Found ${allRemoteNotes.size} remote notes, and ${localNotes.size} local notes"
+                    )
 
-                if (syncMethod == SyncMethod.TITLE) applyMappingChanges(syncResult, syncProvider) // Initial import
-                applyLocalUpdates(syncResult.localUpdates, syncProvider)
+                    // Use SynchronizeNotes to determine what updates are needed
+                    val result =
+                        synchronizeNotes(localNotes, allRemoteNotes, service = syncProvider.type, syncMethod)
+                    Log.d(
+                        tag, "sync updates: ${result.localUpdates.size} local, " +
+                            "${result.remoteUpdates.size} remote"
+                    )
+
+                    if (syncMethod == SyncMethod.TITLE) applyMappingChanges(result, syncProvider) // Initial import
+                    applyLocalUpdates(result.localUpdates, syncProvider)
+                    result
+                } ?: return@withLock GenericError("Failed to fetch remote notes")
+
                 applyRemoteUpdates(syncResult.remoteUpdates)
                 if (syncMethod == SyncMethod.MAPPING && syncProvider.type == CloudService.FILE_STORAGE) {
                     healLegacyTitles(localNotes, allRemoteNotes, syncResult)
@@ -254,12 +259,13 @@ class NoteRepositoryImpl(
                     val syncableNotes = notes.filterNot { it.isLocalOnly }
                     Log.d(tag, "restoreNotes: Re-syncing ${syncableNotes.size} restored notes to ${syncProvider.type}")
                     try {
-                        syncableNotes
-                            .associateWith { syncProvider.createNote(it) }
-                            .forEach { (n, syncNote) ->
-                                idMappingDao.insert(syncNote.getMapping(n.id, syncProvider.type))
-                                noteDao.updateLastModified(n.id, syncNote.lastModified)
+                        processRemoteActions.withRemoteOperationLock {
+                            syncableNotes.forEach { note ->
+                                val syncNote = syncProvider.createNote(note)
+                                idMappingDao.insert(syncNote.getMapping(note.id, syncProvider.type))
+                                noteDao.updateLastModified(note.id, syncNote.lastModified)
                             }
+                        }
                     } catch (e: Exception) {
                         Log.e(tag, "restoreNotes: Error re-syncing restored notes", e)
                     }
@@ -317,6 +323,10 @@ class NoteRepositoryImpl(
 
     override fun getByNotebook(notebookId: Long, sortMethod: SortMethod): Flow<List<Note>> {
         return noteDao.getByNotebook(notebookId, sortMethod)
+    }
+
+    override suspend fun getNoteCountByNotebookId(notebookId: Long, showHiddenNotes: Boolean): Int {
+        return noteDao.getNoteCountByNotebookId(notebookId, showHiddenNotes)
     }
 
     override fun getNonRemoteNotes(provider: CloudService, sortMethod: SortMethod): Flow<List<Note>> {
